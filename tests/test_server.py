@@ -749,12 +749,14 @@ def test_auth_callback_rejects_bad_state():
     client, _ = make_client(
         web={"remote_domain": "home.example.com", "allowed_emails": ["you@gmail.com"], "broker_url": "https://b"}
     )
-    # Remote host + no matching state cookie → 400 regardless of handoff token.
+    # A bad state starts fresh login; it never authenticates this handoff.
     r = client.get(
         "/api/auth/callback?state=x&silver_oauth=anything",
         headers={"Host": "home.example.com"},
     )
-    assert r.status_code == 400
+    assert r.status_code == 302
+    assert r.headers["Location"] == "/api/auth/login?retry=1"
+    assert client.get_cookie("home_session", domain="home.example.com") is None
 
 
 class GoodnightAdapter:

@@ -47,6 +47,13 @@ def create_app(aggregator, home_rows, web):
     def _https():
         return request.headers.get("x-forwarded-proto") == "https" or request.scheme == "https"
 
+    @app.after_request
+    def _auth_response_headers(response):
+        if request.path.startswith("/api/auth/"):
+            response.headers["Cache-Control"] = "no-store"
+            response.headers["Referrer-Policy"] = "no-referrer"
+        return response
+
     @app.before_request
     def _auth():
         if not gate.is_remote(request.headers.get("Host", "")):
@@ -288,13 +295,40 @@ def create_app(aggregator, home_rows, web):
         # Build the callback host from the CONFIGURED remote domain, never the
         # request Host header (which an attacker could spoof to redirect the
         # broker to a hostile domain). The remote domain is tunneled TLS → https.
-        cb = f"https://{gate.remote_domain}/api/auth/callback?{urlencode({'state': st})}"
+        callback_args = {"state": st}
+        if request.args.get("retry") == "1":
+            callback_args["retry"] = "1"
+        cb = f"https://{gate.remote_domain}/api/auth/callback?{urlencode(callback_args)}"
         resp = make_response(redirect(f"{gate.broker_url}/start?{urlencode({'return_url': cb, 'scope': 'openid'})}"))
         resp.set_cookie(STATE_COOKIE, st, max_age=600, httponly=True, secure=_https(), samesite="Lax", path="/")
         grant = request.args.get("grant", "")
         if grant:
             resp.set_cookie(GRANT_COOKIE, grant, max_age=600, httponly=True, secure=_https(), samesite="Lax", path="/")
         return resp
+
+    def _recover_sign_in(reason):
+        # Never redeem the failed callback's identity or grant. A valid existing
+        # session can go home; otherwise require a fresh broker round trip.
+        app.logger.info("sign-in recovery: %s", reason)
+        if gate.current_user():
+            return redirect("/")
+        if request.args.get("retry") != "1":
+            return redirect("/api/auth/login?retry=1")
+        # Carry the retry marker in the callback URL so blocked cookies cannot
+        # cause an endless automatic login loop. This flag grants no authority.
+        return (
+            "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+            "<title>Sign in to Home</title></head>"
+            "<body style='font-family:system-ui;background:#0b0c0e;color:#e7e9ea;"
+            "display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0'>"
+            "<main style='max-width:26rem;padding:1.5rem'><h1>Let's sign you in again</h1>"
+            "<p>We couldn't finish signing you in. Your sign-in link may have expired.</p>"
+            '<a href="/api/auth/login" style="display:inline-block;padding:.8rem 1.2rem;'
+            'background:#e7e9ea;color:#0b0c0e;border-radius:.5rem;text-decoration:none">'
+            "Sign in again</a></main></body></html>",
+            400,
+        )
 
     @app.get("/api/auth/callback")
     def auth_callback():
@@ -303,13 +337,10 @@ def create_app(aggregator, home_rows, web):
         st = request.args.get("state", "")
         cookie_st = request.cookies.get(STATE_COOKIE, "")
         if not st or not cookie_st or not _s.compare_digest(st, cookie_st):
-            return "invalid state", 400
+            return _recover_sign_in("state mismatch")
         email = gate.verify_handoff(request.args.get(HANDOFF_PARAM, ""))
         if not email:
-            resp = make_response("invalid handoff", 401)
-            resp.delete_cookie(STATE_COOKIE, path="/")
-            resp.delete_cookie(GRANT_COOKIE, path="/")
-            return resp
+            return _recover_sign_in("invalid or expired handoff")
         # On-network self-approve: a valid single-use grant ticket approves the
         # broker-VERIFIED email (identity proven by the handoff, network-trust
         # proven by the grant having been issued only to a LAN request).

@@ -764,8 +764,11 @@ function iconFor(c) {
 // answer 401 {authRequired:true} until the user has signed in. Treat any 401 as
 // "not signed in" and send the browser to the login endpoint (which 302s to the
 // broker for Google sign-in, then back). On LAN auth is open, so this never fires.
+let loginRedirectStarted = false;
 function redirectToLogin() {
-  window.location.href = "/api/auth/login";
+  if (loginRedirectStarted) return;
+  loginRedirectStarted = true;
+  window.location.replace("/api/auth/login");
 }
 
 // fetch wrapper that redirects to sign-in on a 401 instead of leaving the SPA
