@@ -3,6 +3,7 @@ import argparse
 import logging
 from pathlib import Path
 
+from homed.access_log import SafeRequestHandler
 from homed.adapters.fans import FansAdapter
 from homed.adapters.gate import GateAdapter
 from homed.adapters.music import MusicAdapter
@@ -40,7 +41,7 @@ def main():
     app = build(cfg)
     bind = cfg.web.get("bind", "0.0.0.0:8099")
     host, _, port = bind.rpartition(":")
-    app.run(host=host or "0.0.0.0", port=int(port), threaded=True)
+    app.run(host=host or "0.0.0.0", port=int(port), threaded=True, request_handler=SafeRequestHandler)
 
 
 if __name__ == "__main__":

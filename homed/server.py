@@ -3,12 +3,13 @@ import json
 import queue
 from pathlib import Path
 from urllib.parse import urlencode, urlparse
+from uuid import uuid4
 
 from flask import Flask, Response, jsonify, make_response, redirect, request, send_from_directory
 from markupsafe import escape
 from werkzeug.utils import safe_join
 
-from homed.auth import GRANT_COOKIE, HANDOFF_PARAM, SESSION_COOKIE, SESSION_TTL, STATE_COOKIE, AuthGate
+from homed.auth import GRANT_COOKIE, HANDOFF_PARAM, SESSION_COOKIE, SESSION_TTL, STATE_COOKIE, AuthGate, audit, grant_id
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 
@@ -280,6 +281,7 @@ def create_app(aggregator, home_rows, web):
         if not gate.remote_domain or not gate.fully_configured:
             return jsonify({"error": "remote access not configured"}), 503
         ticket = gate.make_grant_ticket()
+        audit("grant_issued", grant_id=grant_id(ticket))
         login_url = f"https://{gate.remote_domain}/api/auth/login?{urlencode({'grant': ticket})}"
         return jsonify({"ticket": ticket, "login_url": login_url})
 
@@ -302,6 +304,7 @@ def create_app(aggregator, home_rows, web):
         resp = make_response(redirect(f"{gate.broker_url}/start?{urlencode({'return_url': cb, 'scope': 'openid'})}"))
         resp.set_cookie(STATE_COOKIE, st, max_age=600, httponly=True, secure=_https(), samesite="Lax", path="/")
         grant = request.args.get("grant", "")
+        audit("login_started", grant_supplied=bool(grant), grant_id=grant_id(grant))
         if grant:
             resp.set_cookie(GRANT_COOKIE, grant, max_age=600, httponly=True, secure=_https(), samesite="Lax", path="/")
         return resp
@@ -309,7 +312,7 @@ def create_app(aggregator, home_rows, web):
     def _recover_sign_in(reason):
         # Never redeem the failed callback's identity or grant. A valid existing
         # session can go home; otherwise require a fresh broker round trip.
-        app.logger.info("sign-in recovery: %s", reason)
+        audit("callback_rejected", reason=reason)
         if gate.current_user():
             return redirect("/")
         if request.args.get("retry") != "1":
@@ -345,9 +348,14 @@ def create_app(aggregator, home_rows, web):
         # broker-VERIFIED email (identity proven by the handoff, network-trust
         # proven by the grant having been issued only to a LAN request).
         grant = request.cookies.get(GRANT_COOKIE, "")
-        if grant and gate.consume_grant_ticket(grant):
-            gate.approve_email(email)
+        if grant:
+            if gate.consume_grant_ticket(grant):
+                persistence = gate.approve_email(email)
+                audit("approval_succeeded", verified_email=email, grant_id=grant_id(grant), persistence=persistence)
+            else:
+                audit("approval_denied", verified_email=email, grant_id=grant_id(grant), reason="invalid_or_used_grant")
         if not gate.email_allowed(email):
+            audit("login_denied", verified_email=email, reason="email_not_approved")
             # Denied page with a way forward: when a LAN-only vhost is
             # configured, tell the (identity-verified but unapproved) user how
             # to self-approve from the home network. URL comes from config —
@@ -374,6 +382,7 @@ def create_app(aggregator, home_rows, web):
             resp.delete_cookie(STATE_COOKIE, path="/")
             resp.delete_cookie(GRANT_COOKIE, path="/")
             return resp
+        audit("login_succeeded", verified_email=email)
         resp = make_response(redirect("/"))
         resp.delete_cookie(STATE_COOKIE, path="/")
         resp.delete_cookie(GRANT_COOKIE, path="/")
@@ -395,12 +404,19 @@ def create_app(aggregator, home_rows, web):
         # the SPA only shows "enable remote access" when grant-start will succeed.
         lan = gate.is_trusted_local(host)
         remote = gate.is_remote(host) and gate.fully_configured
+        email = gate.current_user() if remote else None
         if not remote:
-            return jsonify({"email": None, "authRequired": False, "lan": lan})
-        email = gate.current_user()
-        if not email:
-            return jsonify({"authRequired": True, "lan": False}), 401
-        return jsonify({"email": email, "authRequired": True, "lan": False})
+            response = jsonify({"email": None, "authRequired": False, "lan": lan})
+        elif not email:
+            response = make_response(jsonify({"authRequired": True, "lan": False}), 401)
+        else:
+            response = jsonify({"email": email, "authRequired": True, "lan": False})
+        # Generated here, never accepted from a request header or query string.
+        # This lets deployment checks correlate a response with its origin log.
+        request_id = str(uuid4())
+        response.headers["X-Request-ID"] = request_id
+        audit("auth_status", request_id=request_id, verified_email=email)
+        return response
 
     @app.post("/api/auth/logout")
     def auth_logout():

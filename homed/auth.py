@@ -1,5 +1,7 @@
 # homed/auth.py
+import hashlib
 import ipaddress
+import json
 import logging
 import os
 import secrets
@@ -11,6 +13,18 @@ import jwt
 from flask import request
 
 log = logging.getLogger(__name__)
+audit_log = logging.getLogger("homed.auth.audit")
+
+
+def audit(event, **fields):
+    """Only pass explicit safe fields; never request URLs, cookies or JWTs."""
+    audit_log.info(json.dumps({"event": event, **fields}, sort_keys=True))
+
+
+def grant_id(token):
+    """A non-redeemable correlation value, also safe for unverified tickets."""
+    return hashlib.sha256(token.encode()).hexdigest() if token else None
+
 
 SESSION_COOKIE = "home_session"
 STATE_COOKIE = "home_oauth_state"
@@ -138,10 +152,12 @@ class AuthGate:
             tmp.write_text(json.dumps(sorted(self._dynamic)))
             tmp.chmod(0o600)
             os.replace(tmp, self.approved_path)  # atomic
+            return "persisted"
         except OSError as e:
             # Degrades invisibly (the user got in this session via the cookie),
             # so make it diagnosable rather than silent.
-            log.warning("could not persist %s (%s): approval will not survive a session expiry", self.approved_path, e)
+            log.warning("could not persist %s (%s): approval will not survive a process restart", self.approved_path, e)
+            return "failed"
 
     def approve_email(self, email):
         e = (email or "").strip().lower()
@@ -149,9 +165,10 @@ class AuthGate:
             return
         with self._lock:  # guards _dynamic against concurrent approve/persist
             if e in self._dynamic:
-                return
+                # An earlier write may have failed; do not claim durability.
+                return "already_approved"
             self._dynamic.add(e)
-            self._persist_approved()
+            return self._persist_approved()
 
     def email_allowed(self, email):
         if not email:
