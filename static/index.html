@@ -14,6 +14,7 @@
 <script src="/vendor/react-dom.production.min.js"></script>
 <script src="/vendor/babel.min.js"></script>
 <script src="/slider-model.js"></script>
+<script src="/control-order.js?v=3"></script>
 <script src="/operator-view.js?v=3"></script>
 <style>
 :root {
@@ -220,7 +221,7 @@ body {
 .slider-wrap { display: flex; align-items: center; gap: 12px; margin-top: 8px; }
 input[type=range] {
   flex: 1; -webkit-appearance: none; appearance: none;
-  height: 30px; background: transparent; cursor: pointer; min-width: 0;
+  height: 30px; background: transparent; cursor: pointer; min-width: 0; touch-action: none;
 }
 input[type=range]::-webkit-slider-runnable-track {
   height: 7px; border-radius: 3.5px;
@@ -783,20 +784,98 @@ async function apiFetch(url, opts) {
   return res;
 }
 
-async function postCommand(domain, id, payload) {
-  try {
-    const r = await fetch("/api/command", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ domain, id, payload }),
-      credentials: "same-origin",
-    });
-    if (!r.ok) console.error("command failed", domain, id, payload, r.status);
-    return r.ok;
-  } catch (e) {
-    console.error("command error", e);
-    return false;
-  }
+const enqueueControl = ControlOrder.commandQueue();
+
+function commandKey(domain, id) {
+  if (domain === "fans") return "fans:fixtures";
+  if (domain === "pool") return "pool";
+  return domain + ":" + id;
+}
+
+function sendControl(key, url, body, options) {
+  return enqueueControl(key, async () => {
+    if (options?.current && !options.current()) return false;
+    try {
+      options?.onSend?.();
+      const r = await apiFetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      return r.ok && options?.readResult ? await r.json() : r.ok;
+    } catch (_) {
+      return false;
+    }
+  }, options);
+}
+
+function postCommand(domain, id, payload) {
+  const adjustment = payload.value != null || payload.setpoint != null;
+  return sendControl(commandKey(domain, id), "/api/command", { domain, id, payload }, {
+    readResult: domain === "fans" && id === "heaters" && payload.on === true,
+    adjustment, energizes: payload.on === true, supersede: payload.on === false,
+    channel: domain === "fans" && (id === "lights" || id === "heaters") ? id + ":*" : domain + ":" + id,
+  });
+}
+
+function sliderTarget(kind, device) {
+  const id = encodeURIComponent(device.id);
+  const key = kind === "volume" ? "music:" + device.id : "fans:fixtures";
+  const channel = kind + ":" + device.id;
+  const music = kind === "volume";
+  const heater = kind === "heaters";
+  return {
+    id, key, channel, value: device.value,
+    write(value, current, onSend) {
+      const path = music ? "/api/music/" + id + "/cmd" : (heater ? "/api/heaters/" : "/api/fans/") + id;
+      const body = music ? {vol: value}
+        : heater ? {level: value, powerRevision: device.powerRevision} : {lightBrightness: value};
+      return sendControl(key, "/api/raw/" + (music ? "music" : "fans") + "/cmd",
+        {path, body}, {adjustment: true, parallel: !music, channel, current, onSend});
+    },
+    async read() {
+      const response = await apiFetch("/api/slider/" + kind + "/" + id, {cache: "no-store"});
+      if (!response.ok) throw new Error("slider value unavailable");
+      const observation = await response.json();
+      if (heater && observation.powerRevision !== device.powerRevision) observation.ready = false;
+      return observation;
+    },
+  };
+}
+
+function lightTargets(fans) {
+  return fans.filter(f => f.online && f.state?.lightOn).map(f => sliderTarget("lights", {
+    id: f.id, value: f.state.lightBrightness,
+  }));
+}
+
+function heaterTargets(heaters) {
+  return heaters.filter(h => h.online && (h.reportedOn ?? h.state?.on) && h.powerRevision).map(h =>
+    sliderTarget("heaters", {id: h.id, value: h.state.level, powerRevision: h.powerRevision}));
+}
+
+function cancelPatioAdjustments() {
+  enqueueControl.invalidate("fans:fixtures", "heaters:*");
+  enqueueControl.invalidate("fans:fixtures", "lights:*");
+}
+
+function useLatestLoad(path, apply, streamTick) {
+  const order = useRef(null);
+  if (!order.current) order.current = ControlOrder.latestRead();
+  const applyRef = useRef(apply);
+  applyRef.current = apply;
+  const load = useCallback(() => {
+    const ticket = order.current.start();
+    return apiFetch(path).then(r => r.json()).then(data => {
+      if (order.current.accept(ticket)) applyRef.current(data);
+    }).catch(() => {});
+  }, [path]);
+  useEffect(() => {
+    load();
+    return () => order.current.invalidate();
+  }, [load]);
+  useEffect(() => { if (streamTick) load(); }, [streamTick, load]);
+  return load;
 }
 
 // ── Control rows ───────────────────────────────────────────────
@@ -816,7 +895,8 @@ function KindBody({ control, command, iconNode, onHome, bare }) {
   const k = control.kind;
   if (k === "toggle") return <ToggleRow control={control} command={command} iconNode={iconNode} />;
   if (k === "momentary") return <MomentaryRow control={control} command={command} iconNode={iconNode} />;
-  if (k === "slider") return <SliderRow control={control} command={command} iconNode={iconNode} bare={bare} />;
+  if (k === "slider") return <SliderRow
+    control={control} command={command} iconNode={iconNode} bare={bare} />;
   if (k === "speed") return <SpeedRow control={control} command={command} iconNode={iconNode} bare={bare} />;
   if (k === "modes") return <ModesRow control={control} command={command} iconNode={iconNode} bare={bare} />;
   if (k === "segmented") return <SegmentedRow control={control} command={command} iconNode={iconNode} />;
@@ -899,19 +979,60 @@ function MomentaryRow({ control, command, iconNode }) {
 
 function SliderRow({ control, command, iconNode, bare }) {
   const [min, max] = control.range || [1, 100];
-  // Brightness shares the unit-tested slider state machine (uncontrolled input +
-  // commit-on-release) — so dragging is smooth (the thumb isn't tugged back by a
-  // controlled value) and a back-and-forth drag never floods commands.
-  const s = useSliderModel(control.value ?? min, (v) => command(control, { value: v }), { live: true });
+  const devices = control.slider_devices || [];
+  const actual = devices.length
+    ? averageLevels(devices.map(device => device.value), min) : control.value ?? min;
+  const [arming, setArming] = useState(null);
+  useEffect(() => {
+    if (arming?.revisions && Object.entries(arming.revisions).every(([id, revision]) =>
+      devices.some(d => d.id === id && d.powerRevision === revision) ||
+      control.power_revisions?.[id] !== arming.before[id] && control.power_revisions?.[id] !== revision)) {
+      setArming(null);
+    }
+  }, [arming, devices, control.power_revisions]);
+  useEffect(() => {
+    if (!arming) return;
+    const timer = setTimeout(() => setArming(null), 12000);
+    return () => clearTimeout(timer);
+  }, [arming]);
+  // Bind early drags to the exact ON command that opened the slider.
+  const targets = arming ? Object.keys(arming.before).map(id => {
+    const device = {id, value: devices.find(d => d.id === id)?.value};
+    const target = sliderTarget("heaters", device);
+    async function poweredTarget() {
+      const revision = (await arming.result)?.powerRevisions?.[id];
+      return revision && sliderTarget("heaters", {...device, powerRevision: revision});
+    }
+    let newest = 0;
+    return {...target,
+      baseline: async () => (await arming.result)?.levels?.[id],
+      write: async (...args) => {
+        const ticket = ++newest;
+        const powered = await poweredTarget();
+        if (ticket === newest) return powered?.write(...args);
+      },
+      read: async () => (await poweredTarget())?.read(),
+    };
+  }) : devices.map(device => sliderTarget(control.id, device));
+  const s = useSliderModel(actual, targets);
   const pct = max > min ? ((s.value - min) / (max - min)) * 100 : 0;
   const shownPct = control.on ? pct : 0;
-  const tapIcon = () => command(control, control.on ? { on: false } : { value: control.value ?? max });
+  const tapIcon = () => {
+    const on = !(control.on || arming);
+    const result = command(control, {on});
+    if (control.id === "heaters" && on) {
+      const entry = {result, before: control.power_revisions || {}};
+      setArming(entry);
+      Promise.resolve(result).then(reply => setArming(current => current !== entry ? current
+        : reply?.powerRevisions ? {...entry, revisions: reply.powerRevisions} : null));
+    } else setArming(null);
+  };
 
   const sliderInput = (
-    <input ref={s.ref} type="range" min={min} max={max} step="1" defaultValue={s.value}
+    <><input ref={s.ref} type="range" min={min} max={max} step="1" defaultValue={s.value}
            style={{ "--pct": shownPct + "%" }}
            aria-label={control.name}
-           disabled={!control.online} />
+           disabled={!targets.length} /><SliderStatus status={s.status} /></>
   );
 
   // Patio summary row (fans-app `comboDimmerRow` style): no name label, no count.
@@ -921,7 +1042,7 @@ function SliderRow({ control, command, iconNode, bare }) {
     return (
       <React.Fragment>
         <IconBtn control={control} iconNode={iconNode} onClick={tapIcon} disabled={!control.online} />
-        {control.on
+        {control.on || arming
           ? <div style={{ flex: 1, minWidth: 0, display: "flex", alignItems: "center" }}>{sliderInput}</div>
           : <div className="ctl-spacer" />}
       </React.Fragment>
@@ -2161,18 +2282,10 @@ function GateTab({ streamTick }) {
   const [operator, setOperator] = useState(null);
   const [error, setError] = useState(false);
 
-  const load = useCallback(() => {
-    apiFetch("/api/raw/gate")
-      .then((r) => r.json())
-      .then((d) => {
-        if (d && Array.isArray(d.doors)) { setDoors(d.doors); setOperator(d.operator || null); setError(false); }
-        else setError(true);
-      })
-      .catch(() => { /* 401 redirects via apiFetch; keep last good otherwise */ });
-  }, []);
-
-  useEffect(() => { load(); }, [load]);
-  useEffect(() => { if (streamTick) load(); }, [streamTick, load]);
+  const load = useLatestLoad("/api/raw/gate", (d) => {
+    if (d && Array.isArray(d.doors)) { setDoors(d.doors); setOperator(d.operator || null); setError(false); }
+    else setError(true);
+  }, streamTick);
 
   const command = useCallback((doorId, payload) => {
     postCommand("gate", doorId, payload).then(() => setTimeout(load, 350));
@@ -2209,19 +2322,10 @@ function PoolTab({ streamTick }) {
   const [data, setData] = useState(null);
   const [error, setError] = useState(false);
 
-  const load = useCallback(() => {
-    apiFetch("/api/raw/pool")
-      .then((r) => r.json())
-      .then((d) => {
-        if (d && !d.error) { setData(d); setError(false); }
-        else setError(true);
-      })
-      .catch(() => { /* 401 redirects via apiFetch; other errors → keep last good */ });
-  }, []);
-
-  useEffect(() => { load(); }, [load]);
-  // Re-fetch on every SSE frame (the stream already fires on pool changes).
-  useEffect(() => { if (streamTick) load(); }, [streamTick, load]);
+  const load = useLatestLoad("/api/raw/pool", (d) => {
+    if (d && !d.error) { setData(d); setError(false); }
+    else setError(true);
+  }, streamTick);
 
   // Command helpers. Normalized controls go through /api/command; pool heat goes
   // through the raw passthrough. Both optimistically reload shortly after.
@@ -2233,11 +2337,9 @@ function PoolTab({ streamTick }) {
     if (bodyKey === "spa") {
       postCommand("pool", "spa_setpoint", { setpoint }).then(() => setTimeout(load, 350));
     } else {
-      apiFetch("/api/raw/pool/cmd", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ path: "/api/pool/heat", body: { setpoint } }),
-      }).then(() => setTimeout(load, 350)).catch(() => {});
+      sendControl("pool", "/api/raw/pool/cmd", {path: "/api/pool/heat", body: {setpoint}},
+        {adjustment: true, channel: "pool:setpoint"})
+        .then(() => setTimeout(load, 350));
     }
   }, [load]);
 
@@ -2296,125 +2398,174 @@ function fmtRemaining(ms) {
 // Single discrete slider that fills with its --c color; value 0 == off.
 // Shared model for a slider that drives an async/remote device. The known-good
 // pattern (HA/Sonos/Spotify-style):
-//  • the thumb follows the drag INSTANTLY via local state;
-//  • commands are DEBOUNCED — sent only when motion settles (~140ms pause) and
-//    once more on release — so we never flood the device with a stream of values;
-//  • the server value is IGNORED until it CONFIRMS the value we last sent, so a
-//    stale in-flight reading can't snap the thumb to some other place;
-//  • a safety timer clears that guard after a few seconds so we can't get stuck
-//    out of sync if the device never echoes the exact value.
-// React wrapper around the pure SliderModel state machine (static/slider-model.js,
-// unit-tested in slider-model.test.js). The input is UNCONTROLLED and we bind the
-// real NATIVE events — because React remaps `onChange` onto the native `input`
-// event, so it fires on every drag tick, not on release. Native `input` = drag
-// (thumb only), native `change` = release (commit exactly once). A 4s safety
-// timer fires a `timeout` event so a lost/missed command reconciles to truth.
-// Live-follow throttle: while dragging in `live` mode, send at most one command
-// per this interval (plus the guaranteed final one on release), so the device
-// follows the drag in real time without being flooded.
-const SLIDER_LIVE_MS = 180;
+// The thumb follows the drag. Writes go through the shared command queue,
+// and a release holds the requested value until a device read settles it.
+const SLIDER_SETTLE_MS = 400;
+const SLIDER_FEED_SETTLE_MS = 4000;
 
-function useSliderModel(serverValue, commit, opts) {
-  const live = !!(opts && opts.live);
-  const lastLive = useRef(0);
-  const elRef = useRef(null);
-  const stateRef = useRef(SliderModel.initial(serverValue));
-  const [value, setValue] = useState(serverValue);
-  const safety = useRef(null);
-  const commitRef = useRef(commit);
-  commitRef.current = commit;
-  const serverRef = useRef(serverValue);   // latest device reading, for timeout reconcile
-  serverRef.current = serverValue;
-  const inFlight = useRef(false);           // a live-follow commit's POST is still outstanding
-  const lastCommit = useRef(null);          // promise returned by the last commit() call
-  const applyRef = useRef(null);
-
-  applyRef.current = (event) => {
-    const prev = stateRef.current;
-    const r = SliderModel.reduce(prev, event);
-    stateRef.current = r.state;
-    if (r.state.value !== prev.value) {
-      setValue(r.state.value);
-      // When the device (not the user's live drag) moved the value, push it into
-      // the uncontrolled input so the thumb follows.
-      if ((event.type === "server" || event.type === "timeout") && elRef.current) {
-        elRef.current.value = String(r.state.value);
-      }
-    }
-    if (r.command != null) {
-      lastCommit.current = commitRef.current(r.command);   // may be a promise (gates live-follow)
-      clearTimeout(safety.current);
-      // On unconfirmed commit, reconcile to the LATEST device reading (the device
-      // may never emit a fresh server event if it never moved off its old value).
-      safety.current = setTimeout(() => applyRef.current({ type: "timeout", server: serverRef.current }), 4000);
-    }
-  };
-
-  // Server/snapshot updates flow through the reducer (ignored mid-drag / while a
-  // command is pending until the device echoes it).
-  useEffect(() => { applyRef.current({ type: "server", v: serverValue }); }, [serverValue]);
-  useEffect(() => () => clearTimeout(safety.current), []);
-
-  // Stable callback ref: wire the NATIVE events whenever the <input> actually
-  // mounts (it may be conditionally rendered, e.g. hidden while a light is off)
-  // and tear them down on unmount. native 'input' = drag (thumb only), native
-  // 'change' = release (commit once). React maps onChange onto native input, so
-  // it fires every tick — we must bind the real native events to get release.
-  const refCb = useRef(null);
-  if (!refCb.current) {
-    refCb.current = (el) => {
-      const prev = elRef.current;
-      if (prev && prev.__sl) {
-        prev.removeEventListener("input", prev.__sl.i);
-        prev.removeEventListener("change", prev.__sl.c);
-        prev.__sl = null;
-      }
-      elRef.current = el;
-      if (el) {
-        el.value = String(stateRef.current.value);
-        // Gate the next live update on the PREVIOUS one's POST completing (plus a
-        // min interval), so a slow cloud device (Leviton) can't build a command
-        // backlog while a fast device (WiiM) still feels smooth. The reducer
-        // ignores server readings mid-drag, so gating never fights the thumb.
-        const gate = () => {
-          const p = lastCommit.current;
-          if (p && typeof p.then === "function") {
-            inFlight.current = true;
-            const clear = () => { inFlight.current = false; };
-            p.then(clear, clear);
-          }
-        };
-        const i = (e) => {
-          const v = parseInt(e.target.value, 10);
-          if (live && !inFlight.current && Date.now() - lastLive.current >= SLIDER_LIVE_MS) {
-            lastLive.current = Date.now();
-            applyRef.current({ type: "livecommit", v });   // throttled, completion-gated live update
-            gate();
-          } else {
-            applyRef.current({ type: "drag", v });         // thumb only
-          }
-        };
-        const c = (e) => {
-          applyRef.current({ type: "release", v: parseInt(e.target.value, 10) });  // final value always sends
-          gate();
-        };
-        el.__sl = { i: i, c: c };
-        el.addEventListener("input", i);
-        el.addEventListener("change", c);
-      }
-    };
-  }
-
-  return { value, ref: refCb.current };
+function averageLevels(values, fallback) {
+  const known = values.filter(Number.isFinite);
+  return known.length ? Math.round(known.reduce((sum, n) => sum + n, 0) / known.length) : fallback;
 }
 
-function PatioSlider({ value, color, onInput, suffix }) {
-  const s = useSliderModel(value, onInput, { live: true });
+function SliderStatus({ status }) {
+  return status ? <span className="ctl-stat" role="status">{status}</span> : null;
+}
+
+function useSliderModel(serverValue, targets) {
+  const input = useRef(null);
+  const installed = useRef(null);
+  const pointer = useRef(null);
+  const gestureRef = useRef(null);
+  const holdTimer = useRef(null);
+  const latest = useRef({ serverValue, targets });
+  latest.current = { serverValue, targets };
+  const state = useRef(SliderModel.initial(serverValue));
+  const [value, setValue] = useState(serverValue);
+  const [status, setStatus] = useState(null);
+
+  function paint(next, setInput = false) {
+    state.current = next;
+    setValue(next.value);
+    if (setInput && input.current) input.current.value = String(next.value);
+  }
+
+  useEffect(() => {
+    if (!gestureRef.current) {
+      setStatus(null);
+      paint(SliderModel.reduce(state.current, {type: "server", v: serverValue}).state, true);
+    }
+  }, [serverValue]);
+
+  const events = useRef(null);
+  events.current = {
+    move(value) {
+      const gesture = gestureRef.current?.dragging ? gestureRef.current : events.current.start();
+      paint(SliderModel.reduce(state.current, {type: "drag", v: value}).state);
+      for (const target of gesture.targets) {
+        if (!target.current()) continue;
+        target.write(value, target.current, () => target.expected.add(value));
+      }
+    },
+    start() {
+      clearTimeout(holdTimer.current);
+      if (gestureRef.current) gestureRef.current.cancelled = true;
+      const gesture = {dragging: true, cancelled: false, targets: []};
+      gestureRef.current = gesture;
+      gesture.targets = latest.current.targets.map(target => {
+        const current = enqueueControl.begin(target.key, target.channel);
+        return {...target, expected: new Set([target.value]),
+          current: () => !gesture.cancelled && current()};
+      });
+      setStatus(null);
+      return gesture;
+    },
+    async release(value) {
+      const gesture = gestureRef.current;
+      if (!gesture?.dragging) return;
+      if (!gesture.targets.length) {
+        events.current.cancel();
+        return;
+      }
+      gesture.dragging = false;
+      paint(SliderModel.reduce(state.current, {type: "release", v: value}).state);
+      setStatus(null);
+      const feedAtRelease = latest.current.serverValue;
+      const results = await Promise.all(gesture.targets.map(target =>
+        ControlOrder.confirmAdjustment(value, {
+          ...target, write: async v => {
+            await target.write(v, target.current);
+            if (target.baseline) target.expected.add(await target.baseline());
+          },
+          wait: () => new Promise(resolve => setTimeout(resolve, SLIDER_SETTLE_MS)),
+        })
+      ));
+      if (gestureRef.current !== gesture) return;
+      gestureRef.current = null;
+      const settled = results.filter(r => r.status !== "superseded");
+      const confirmed = settled.filter(r => r.status === "confirmed");
+      if (!settled.length) {
+        paint(SliderModel.initial(latest.current.serverValue), true);
+        setStatus(null);
+        return;
+      }
+      if (confirmed.length === results.length) {
+        // Keep ignoring cached echoes until the normal feed catches up.
+        const next = SliderModel.reduce(state.current, {type: "server", v: latest.current.serverValue}).state;
+        paint(next, true);
+        const observed = averageLevels(confirmed.map(r => r.value), value);
+        const timer = setTimeout(async () => {
+          if (state.current.pending == null) return;
+          const reads = await Promise.allSettled(gesture.targets.map(target => target.read()));
+          if (holdTimer.current !== timer || gestureRef.current || state.current.pending == null) return;
+          const actual = averageLevels(reads.filter(r => r.value?.ready !== false).map(r => r.value?.value), latest.current.serverValue ?? observed);
+          paint(SliderModel.initial(actual), true);
+        }, SLIDER_FEED_SETTLE_MS);
+        holdTimer.current = timer;
+        setStatus(null);
+        return;
+      }
+      const actual = latest.current.serverValue !== feedAtRelease ? latest.current.serverValue
+        : averageLevels(settled.map(r => r.value), latest.current.serverValue);
+      paint(SliderModel.initial(actual), true);
+      setStatus(results.length > 1 ? "Set " + confirmed.length + " of " + results.length
+        : settled[0].status === "changed" ? "Changed elsewhere" : "Couldn’t set to " + value + "%");
+    },
+    cancel() {
+      clearTimeout(holdTimer.current);
+      holdTimer.current = null;
+      if (gestureRef.current?.dragging) gestureRef.current.cancelled = true;
+      gestureRef.current = null;
+      paint(SliderModel.initial(latest.current.serverValue), true);
+      setStatus(null);
+    },
+  };
+
+  const ref = useCallback(el => {
+    if (input.current) {
+      clearTimeout(holdTimer.current);
+      holdTimer.current = null;
+      for (const [type, fn] of Object.entries(installed.current)) {
+        (type === "pointerup" ? window : input.current).removeEventListener(type, fn);
+      }
+      if (gestureRef.current?.dragging) gestureRef.current.cancelled = true;
+      gestureRef.current = null;
+      pointer.current = null;
+    }
+    input.current = el;
+    if (!el) return;
+    el.value = String(state.current.value);
+    const read = event => Number(event.target.value);
+    installed.current = {
+      pointerdown: event => { pointer.current = event.pointerId; },
+      pointerup: event => {
+        if (pointer.current !== event.pointerId) return;
+        pointer.current = null;
+        events.current.release(Number(el.value));
+      },
+      input: event => events.current.move(read(event)),
+      change: event => events.current.release(read(event)),
+      pointercancel: () => {
+        pointer.current = null;
+        events.current.cancel();
+      },
+    };
+    for (const [type, fn] of Object.entries(installed.current)) {
+      (type === "pointerup" ? window : el).addEventListener(type, fn);
+    }
+  }, []);
+
+  return { value, status, ref };
+}
+
+function PatioSlider({ value, color, targets, suffix }) {
+  const s = useSliderModel(value, targets);
   return (
     <div className="slider-wrap" style={{ marginTop: 0 }}>
       <input ref={s.ref} type="range" min="1" max="100" step="1" defaultValue={s.value}
-             style={{ "--pct": s.value + "%" }} />
+             disabled={!targets.length} style={{ "--pct": s.value + "%" }} />
       {suffix !== false ? <span className="slider-val">{s.value}%</span> : null}
+      <SliderStatus status={s.status} />
     </div>
   );
 }
@@ -2495,8 +2646,7 @@ function FanCard({ fan, deadline, cmd, onBreeze, embedded }) {
                 onClick={() => cmd({ lightOn: !lightOn })}>{BULB_SVG}</button>
         {lightOn ? (
           <div className="ctl-main">
-            <PatioSlider value={lightLevel || 1} color="var(--amber)"
-                         onInput={(v) => cmd({ lightOn: v > 0, lightBrightness: v })} />
+            <PatioSlider value={lightLevel || 1} color="var(--amber)" targets={lightTargets([fan])} />
           </div>
         ) : <div className="ctl-spacer" />}
       </div>
@@ -2505,25 +2655,26 @@ function FanCard({ fan, deadline, cmd, onBreeze, embedded }) {
 }
 
 // One heater card: header + a single intensity slider (Leviton dimmer style).
-function HeaterCard({ heater, deadline, cmd, embedded }) {
+function HeaterCard({ heater, deadline, cmd, embedded, pending }) {
   const st = heater.state || {};
   const level = st.level ?? 0;
-  const on = !!st.on && level > 0;
+  const on = heater.reportedOn ?? !!st.on;
   return (
     <div className={(embedded ? "patio-device" : "card") + (heater.online ? "" : " offline")}
          style={heater.online ? null : { opacity: .45 }}>
       <div className="card-title-row">
         <div className="card-title">{heater.name}</div>
-        {!heater.online ? <span className="card-status">Unreachable</span>
+        {pending ? <span className="card-status">Switching…</span>
+          : !heater.online ? <span className="card-status">Unreachable</span>
           : deadline ? <span className="sleep-chip">{MOON_SVG}{fmtRemaining(deadline - Date.now())}</span> : null}
       </div>
       <div className={"ctl" + (on ? " on" : "")} style={{ "--c": "var(--orange)" }}>
         <button className="ctl-icon" aria-label={heater.name + " " + (on ? "on" : "off")}
-                onClick={() => cmd({ power: !on })}>{HEAT_SVG}</button>
-        {on ? (
+                disabled={pending?.on === false} onClick={() => cmd({ power: !(pending?.on ?? on) })}>{HEAT_SVG}</button>
+        {on && !pending ? (
           <div className="ctl-main">
-            <PatioSlider value={level || 1} color="var(--orange)"
-                         onInput={(v) => cmd({ level: v })} />
+            <PatioSlider key={heater.powerRevision} value={level || 1} color="var(--orange)"
+                         targets={heaterTargets([heater])} />
           </div>
         ) : <div className="ctl-spacer" />}
       </div>
@@ -2539,19 +2690,31 @@ function PatioTab({ streamTick }) {
   const [fansOpen, setFansOpen] = useState(false);     // per-fan list collapsed by default
   const [heatersOpen, setHeatersOpen] = useState(false);
   const [, forceTick] = useState(0);            // 1s ticker for the countdown chips
-
-  const load = useCallback(() => {
-    apiFetch("/api/raw/fans")
-      .then((r) => r.json())
-      .then((d) => {
-        if (d && !d.error && Array.isArray(d.fans)) { setData(d); setError(false); }
-        else setError(true);
-      })
-      .catch(() => { /* 401 redirects via apiFetch; keep last good otherwise */ });
+  const heaterPower = useRef(new Map());
+  const [, refreshPending] = useState(0);
+  const clearHeaterPower = useCallback((id, entry) => {
+    if (heaterPower.current.get(id) !== entry) return;
+    clearTimeout(entry.timeout);
+    heaterPower.current.delete(id);
+    refreshPending(value => value + 1);
   }, []);
+  useEffect(() => () => {
+    heaterPower.current.forEach(entry => clearTimeout(entry.timeout));
+    heaterPower.current.clear();
+  }, []);
+  useEffect(() => {
+    for (const heater of data?.heaters || []) {
+      const entry = heaterPower.current.get(heater.id);
+      if (entry?.accepted && heater.online && heater.reportedOn === entry.on) {
+        clearHeaterPower(heater.id, entry);
+      }
+    }
+  }, [data, clearHeaterPower]);
 
-  useEffect(() => { load(); }, [load]);
-  useEffect(() => { if (streamTick) load(); }, [streamTick, load]);
+  const load = useLatestLoad("/api/raw/fans", (d) => {
+    if (d && !d.error && Array.isArray(d.fans)) { setData(d); setError(false); }
+    else setError(true);
+  }, streamTick);
 
   // Tick once a second so the sleep countdown chips update in place.
   useEffect(() => {
@@ -2559,22 +2722,43 @@ function PatioTab({ streamTick }) {
     return () => clearInterval(t);
   }, []);
 
-  // Raw passthrough command, then reload to reconcile to truth.
-  const rawCmd = useCallback((path, body) => {
-    // Returns the POST promise so slider live-follow can gate the next update on
-    // completion (no command backlog on slow cloud devices like Leviton).
-    return apiFetch("/api/raw/fans/cmd", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ path, body: body || {} }),
-    }).then(() => setTimeout(load, 300)).catch(() => {});
+  const rawCmd = useCallback((path, body, key = "fans:fixtures", options) => {
+    return sendControl(key, "/api/raw/fans/cmd", {path, body: body || {}}, options).then(ok => {
+      if (ok) setTimeout(load, 300);
+      return ok;
+    });
   }, [load]);
 
-  // encodeURIComponent the device id so reserved chars (?, #, /) in an upstream
-  // id can't reshape the path (matches the gate image path's encoding).
-  const fanCmd = useCallback((id, body) => rawCmd("/api/fans/" + encodeURIComponent(id), body), [rawCmd]);
-  const heaterCmd = useCallback((id, body) => rawCmd("/api/heaters/" + encodeURIComponent(id), body), [rawCmd]);
-  const allCmd = useCallback((body) => rawCmd("/api/all", body), [rawCmd]);
+  const fanCmd = useCallback((id, body) => rawCmd("/api/fans/" + encodeURIComponent(id), body, "fans:fixtures", {
+    supersede: body.lightOn === false,
+    channel: "lightOn" in body ? "lights:" + id : "fans:" + id,
+  }), [rawCmd]);
+  const heaterCmd = useCallback((id, body) => {
+    const waiting = heaterPower.current.get(id);
+    if (waiting) {
+      if (body.power !== false || waiting.on === false) return Promise.resolve(false);
+      clearHeaterPower(id, waiting);
+    }
+    const sendingPower = typeof body.power === "boolean";
+    const entry = { on: body.power, accepted: false };
+    if (sendingPower) {
+      heaterPower.current.set(id, entry);
+      entry.timeout = setTimeout(() => clearHeaterPower(id, entry), 12000);
+      refreshPending(value => value + 1);
+    }
+    return rawCmd("/api/heaters/" + encodeURIComponent(id), body, "fans:fixtures", {
+      channel: "heaters:" + id, energizes: body.power === true, supersede: body.power === false,
+    }).then(ok => {
+      if (sendingPower) {
+        if (ok) entry.accepted = true;
+        else clearHeaterPower(id, entry);
+      }
+      return ok;
+    });
+  }, [rawCmd, clearHeaterPower]);
+  const allCmd = useCallback((body) => rawCmd("/api/all", body, "fans:fixtures", {
+    supersede: body.lightOn === false, channel: "lightOn" in body ? "lights:*" : "fans:*",
+  }), [rawCmd]);
 
   if (!data) {
     return (
@@ -2593,7 +2777,10 @@ function PatioTab({ streamTick }) {
   // ── Combo aggregate helpers (fans-app Home tab) ─────────────────
   const fansOnAny = fans.some((f) => f.state && f.state.fanOn);
   const lightsOnAny = fans.some((f) => f.state && f.state.lightOn);
-  const heatersOnAny = heaters.some((h) => h.state && h.state.on && (h.state.level ?? 0) > 0);
+  const heaterIsOn = h => h.reportedOn ?? h.state?.on;
+  const heatersOnAny = heaters.some(heaterIsOn);
+  const heaterPowerPending = heaters.some(h => heaterPower.current.has(h.id));
+  const canTurnHeatersOff = heaters.some(h => heaterPower.current.get(h.id)?.on ?? heaterIsOn(h));
   const onFans = fans.filter((f) => f.state && f.state.fanOn);
   const sharedSpeed = onFans.length && onFans.every((f) => f.state.fanSpeed === onFans[0].state.fanSpeed)
     ? onFans[0].state.fanSpeed : -1;
@@ -2604,7 +2791,7 @@ function PatioTab({ streamTick }) {
     ? Math.round(list.reduce((a, x) => a + (get(x) || 0), 0) / list.length) : 0;
   const onLights = fans.filter((f) => f.state && f.state.lightOn);
   const lightAvg = avg(onLights, (f) => f.state.lightBrightness);
-  const onHeaters = heaters.filter((h) => h.state && h.state.on);
+  const onHeaters = heaters.filter(heaterIsOn);
   const heaterAvg = avg(onHeaters, (h) => h.state.level);
 
   // group status (N of M, Mixed) — fans-app rowStat
@@ -2618,8 +2805,11 @@ function PatioTab({ streamTick }) {
     return <span className={"ctl-stat" + (off ? " warn" : "")}>{t}</span>;
   };
 
-  // Heaters have no group endpoint — fan out per heater.
-  const allHeaters = (body) => heaters.forEach((h) => heaterCmd(h.id, body));
+  const allHeaters = (power) => Promise.all(heaters.map(h => heaterCmd(h.id, {power})));
+  const patioGoodnight = () => {
+    cancelPatioAdjustments();
+    return rawCmd("/api/goodnight", {}, "fans:fixtures", {channel:"*", supersede:true});
+  };
 
   const pickBreeze = (n) => {
     if (!breeze) return;
@@ -2664,7 +2854,7 @@ function PatioTab({ streamTick }) {
           {lightsOnAny ? (
             <div className="ctl-main">
               <PatioSlider value={lightAvg || 1} color="var(--amber)" suffix={false}
-                           onInput={(v) => allCmd({ lightOn: true, lightBrightness: v })} />
+                           targets={lightTargets(fans)} />
             </div>
           ) : <div className="ctl-spacer" />}
           {rowStat(fans, (f) => f.state.lightOn, (f) => f.online, (f) => f.state.lightBrightness, (v) => v + "%")}
@@ -2690,14 +2880,16 @@ function PatioTab({ streamTick }) {
           {/* All Heaters */}
           <div className={"ctl" + (heatersOnAny ? " on" : "")} style={{ "--c": "var(--orange)" }}>
             <button className="ctl-icon" aria-label={"all heaters " + (heatersOnAny ? "on" : "off")}
-                    onClick={() => allHeaters({ power: !heatersOnAny })}>{HEAT_SVG}</button>
-            {heatersOnAny ? (
+                    disabled={heaterPowerPending && !canTurnHeatersOff}
+                    onClick={() => allHeaters(!canTurnHeatersOff)}>{HEAT_SVG}</button>
+            {heatersOnAny && !heaterPowerPending ? (
               <div className="ctl-main">
-                <PatioSlider value={heaterAvg || 1} color="var(--orange)" suffix={false}
-                             onInput={(v) => allHeaters({ level: v })} />
+                <PatioSlider key={heaters.map(h => h.powerRevision).join(",")} value={heaterAvg || 1}
+                             color="var(--orange)" suffix={false} targets={heaterTargets(heaters)} />
               </div>
             ) : <div className="ctl-spacer" />}
-            {rowStat(heaters, (h) => h.state.on && (h.state.level ?? 0) > 0, (h) => h.online, (h) => h.state.level, (v) => v + "%")}
+            {heaterPowerPending ? <span className="ctl-stat">Switching…</span>
+              : rowStat(heaters, heaterIsOn, (h) => h.online, (h) => h.state.level, (v) => v + "%")}
           </div>
 
           {/* Each heater (collapsed by default) */}
@@ -2706,7 +2898,8 @@ function PatioTab({ streamTick }) {
             <span className="chev">{CHEVRON_SVG}</span>
           </button>
           {heatersOpen ? heaters.map((h) => (
-            <HeaterCard key={h.id} embedded heater={h} deadline={deadlineFor(h)} cmd={(body) => heaterCmd(h.id, body)} />
+            <HeaterCard key={h.id} embedded heater={h} deadline={deadlineFor(h)}
+                        pending={heaterPower.current.get(h.id)} cmd={(body) => heaterCmd(h.id, body)} />
           )) : null}
         </div>
       ) : null}
@@ -2717,7 +2910,7 @@ function PatioTab({ streamTick }) {
           <button className={"pill" + (anyArmed ? " accent" : "")} style={{ flex: 1 }}
                   onClick={() => setSleepOpen(true)}>Sleep Timer{anyArmed ? " (on)" : ""}</button>
           <button className="pill" style={{ flex: 1 }}
-                  onClick={() => rawCmd("/api/goodnight", {})}>Goodnight</button>
+                  onClick={patioGoodnight}>Goodnight</button>
         </div>
       </div>
 
@@ -2737,7 +2930,7 @@ function PatioTab({ streamTick }) {
                         onClick={() => { rawCmd("/api/sleep", { minutes: p.minutes }); setSleepOpen(false); }}>{p.label}</button>
               ))}
             </div>
-            <button className="sheet-row" onClick={() => { rawCmd("/api/goodnight", {}); setSleepOpen(false); }}>Goodnight (off now)</button>
+            <button className="sheet-row" onClick={() => { patioGoodnight(); setSleepOpen(false); }}>Goodnight (off now)</button>
             {anyArmed ? (
               <button className="sheet-row danger" onClick={() => { rawCmd("/api/sleep", { minutes: 0 }); setSleepOpen(false); }}>Cancel timer</button>
             ) : null}
@@ -2763,20 +2956,23 @@ const MUSIC_ACTIVE = new Set(["play", "pause"]);
 
 // Volume slider for a player; mirrors the patio slider track styling. value 0
 // allowed (a muted/quiet player), so min is 0 here (transport, not on/off).
-function VolSlider({ value, onCommit }) {
-  const s = useSliderModel(value, onCommit, { live: true });
+function VolSlider({ player }) {
+  const s = useSliderModel(player.vol ?? 0, player.online ? [
+    sliderTarget("volume", {id: player.id, value: player.vol}),
+  ] : []);
   return (
     <div className="np-vol">
       {VOL_SVG}
       <input ref={s.ref} type="range" min="0" max="100" step="1" defaultValue={s.value}
-             style={{ "--pct": s.value + "%", "--c": "var(--teal)" }} />
+             disabled={!player.online} style={{ "--pct": s.value + "%", "--c": "var(--teal)" }} />
       <span className="slider-val">{s.value}</span>
+      <SliderStatus status={s.status} />
     </div>
   );
 }
 
 // One active player: art + meta, then transport + volume.
-function PlayerCard({ player, onCmd, onVol }) {
+function PlayerCard({ player, onCmd }) {
   // Optimistic transport: flip play/pause INSTANTLY on tap, then reconcile once
   // the server (push/SSE) reflects it — or a 4s safety timer clears the guess.
   const [optStatus, setOptStatus] = useState(null);
@@ -2820,7 +3016,7 @@ function PlayerCard({ player, onCmd, onVol }) {
         <button className="tbtn primary" aria-label={playing ? "Pause" : "Play"}
                 onClick={toggle}>{playing ? PAUSE_SVG : PLAY_SVG}</button>
         <button className="tbtn" aria-label="Next" onClick={() => onCmd(player.id, "next")}>{NEXT_SVG}</button>
-        <VolSlider value={player.vol ?? 0} onCommit={(v) => onVol(player.id, v)} />
+        <VolSlider player={player} />
       </div>
     </div>
   );
@@ -2831,36 +3027,21 @@ function MusicTab({ streamTick }) {
   const [error, setError] = useState(false);
   const [idleOpen, setIdleOpen] = useState(false);
 
-  const load = useCallback(() => {
-    apiFetch("/api/raw/music")
-      .then((r) => r.json())
-      .then((d) => {
-        if (d && !d.error && Array.isArray(d.players)) { setData(d); setError(false); }
-        else setError(true);
-      })
-      .catch(() => { /* 401 redirects via apiFetch; keep last good otherwise */ });
-  }, []);
-
-  useEffect(() => { load(); }, [load]);
-  useEffect(() => { if (streamTick) load(); }, [streamTick, load]);
+  const load = useLatestLoad("/api/raw/music", (d) => {
+    if (d && !d.error && Array.isArray(d.players)) { setData(d); setError(false); }
+    else setError(true);
+  }, streamTick);
 
   // Raw passthrough to the player's LEADER, then reload to reconcile to truth.
   // encodeURIComponent the id so reserved chars in an upstream uuid can't
   // reshape the path (matches the gate/fans id encoding).
   const playerCmd = useCallback((id, action) => {
-    apiFetch("/api/raw/music/cmd", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ path: "/api/music/" + encodeURIComponent(id) + "/cmd", body: { action } }),
-    }).then(() => setTimeout(load, 300)).catch(() => {});
-  }, [load]);
-
-  const setPlayerVol = useCallback((id, vol) => {
-    return apiFetch("/api/raw/music/cmd", {   // return promise so live-follow gates on completion
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ path: "/api/music/" + encodeURIComponent(id) + "/cmd", body: { vol } }),
-    }).then(() => setTimeout(load, 300)).catch(() => {});
+    return sendControl("music:" + id, "/api/raw/music/cmd", {
+      path: "/api/music/" + encodeURIComponent(id) + "/cmd", body: {action},
+    }).then(ok => {
+      if (ok) setTimeout(load, 300);
+      return ok;
+    });
   }, [load]);
 
   if (!data) {
@@ -2879,7 +3060,7 @@ function MusicTab({ streamTick }) {
     <React.Fragment>
       {/* Active players: one now-playing card each (a group shows once). */}
       {active.map((p) => (
-        <PlayerCard key={p.id} player={p} onCmd={playerCmd} onVol={setPlayerVol} />
+        <PlayerCard key={p.id} player={p} onCmd={playerCmd} />
       ))}
 
       {active.length === 0 ? (
@@ -2968,6 +3149,9 @@ function predict(control, payload) {
         ? { value: payload.value, on: true }
         : { on: !!payload.on };
     case "slider":
+      if ("value" in payload && control.domain === "fans" && control.id === "heaters") {
+        return { value: payload.value };
+      }
       return "value" in payload
         ? { value: payload.value, on: true }
         : { on: !!payload.on };
@@ -3030,6 +3214,13 @@ const OPTIMISTIC_MAX_MS = 20000;
 
 function App() {
   const [state, setState] = useState({ controls: [] });
+  const snapshotOrder = useRef(null);
+  if (!snapshotOrder.current) snapshotOrder.current = ControlOrder.revisionGate();
+  const acceptSnapshot = (snapshot) => {
+    if (!Array.isArray(snapshot?.controls) || !snapshotOrder.current(snapshot.revision)) return false;
+    setState(snapshot);
+    return true;
+  };
   const [sections, setSections] = useState([]);    // [{title, ids:[{domain,id}], snapshot:{key->control}}]
   const [tab, setTab] = useState(tabFromPath);
   // Deep-link: reflect the active tab in the URL path and follow back/forward.
@@ -3067,7 +3258,8 @@ function App() {
   // fans/lights/heaters off AND spa + pool light + on-auxiliaries off. No
   // confirm; the server fans out per domain and SSE reconciles the UI.
   const goodnight = useCallback(() => {
-    apiFetch("/api/goodnight", { method: "POST" })
+    cancelPatioAdjustments();
+    sendControl("fans:fixtures", "/api/goodnight", {}, {channel:"*", supersede:true})
       .catch(() => { /* 401 redirects via apiFetch; SSE reconciles the rest */ });
   }, []);
 
@@ -3111,7 +3303,7 @@ function App() {
   useEffect(() => {
     if (authState !== "ok") return;
     apiFetch("/api/state")
-      .then((r) => r.json()).then((d) => setState(d)).catch(() => {});
+      .then((r) => r.json()).then(acceptSnapshot).catch(() => {});
     apiFetch("/api/home")
       .then((r) => r.json())
       .then((d) => {
@@ -3154,7 +3346,10 @@ function App() {
         last.t = Date.now();
         try {
           const d = JSON.parse(ev.data);
-          if (d && d.controls) { setConnected(true); setState(d); setStreamTick((t) => t + 1); }
+          if (d && d.controls) {
+            setConnected(true);
+            if (acceptSnapshot(d)) setStreamTick((t) => t + 1);
+          }
         } catch (e) { /* ignore malformed frame */ }
       };
       // Server heartbeat (~every 20s): proves the stream is alive even when no

@@ -66,6 +66,22 @@ def make_auth_client(home_rows=None, web=None):
     return app.test_client(), adapter, gate
 
 
+def test_slider_read_proxies_to_the_device_level_endpoint_without_caching(monkeypatch):
+    client, adapter = make_client()
+    paths = []
+
+    def read(path):
+        paths.append(path)
+        return {"value": 65, "ready": True, "powerRevision": "current"}
+
+    monkeypatch.setattr(adapter, "get_json", read, raising=False)
+    response = client.get("/api/slider/heaters/101")
+    assert response.get_json() == {"value": 65, "ready": True, "powerRevision": "current"}
+    assert response.cache_control.no_store
+    assert paths == ["/api/slider/heaters/101"]
+    assert client.get("/api/slider/unknown/101").status_code == 404
+
+
 class FakePoolAdapter:
     domain = "pool"
 

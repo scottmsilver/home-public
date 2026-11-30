@@ -3,6 +3,7 @@ import threading
 from urllib.parse import quote, unquote
 
 import websocket
+import requests
 
 from homed.adapters.base import Adapter
 from homed.model import Control
@@ -12,6 +13,14 @@ def _shared(values):
     """Single agreed value among 'on' devices, else None."""
     s = set(values)
     return values[0] if len(s) == 1 else None
+
+
+def _slider_devices(devices, field):
+    return [
+        {"id": device["id"], "value": device["state"].get(field),
+         "powerRevision": device.get("powerRevision")}
+        for device in devices if device.get("online")
+    ]
 
 
 class FansAdapter(Adapter):
@@ -102,6 +111,7 @@ class FansAdapter(Adapter):
                 kind="slider",
                 on=bool(on_lights),
                 value=_shared(brights) if brights else None,
+                slider_devices=_slider_devices(on_lights, "lightBrightness"),
                 range=(1, 100),
                 offline=sum(1 for f in fans if not f.get("online", True)),
                 status=f"{len(on_lights)} of {len(fans)}" if fans else None,
@@ -111,7 +121,7 @@ class FansAdapter(Adapter):
 
         # All Heaters (slider) — only if present
         if heaters:
-            on_h = [h for h in heaters if h.get("state", {}).get("on")]
+            on_h = [h for h in heaters if h.get("reportedOn", h.get("state", {}).get("on"))]
             levels = [h["state"].get("level") for h in on_h if h["state"].get("level") is not None]
             out.append(
                 Control(
@@ -125,6 +135,8 @@ class FansAdapter(Adapter):
                     offline=sum(1 for h in heaters if not h.get("online", True)),
                     status=f"{len(on_h)} of {len(heaters)}",
                     online=any(h.get("online") for h in heaters),
+                    power_revisions={h["id"]: h["powerRevision"] for h in heaters if h.get("powerRevision")},
+                    slider_devices=_slider_devices(on_h, "level"),
                 )
             )
         return out
@@ -148,11 +160,34 @@ class FansAdapter(Adapter):
             self.post_json("/api/all", body)
         elif control_id == "heaters":
             data = self.get_json("/api/fans")
+            revisions = payload.get("powerRevisions")
+            failed = []
+            powered = {}
+            levels = {}
             for h in data.get("heaters", []):
-                if value is not None:
-                    self.post_json(f"/api/heaters/{quote(h['id'], safe='')}", {"level": int(value)})
-                elif on is not None:
-                    self.post_json(f"/api/heaters/{quote(h['id'], safe='')}", {"power": bool(on)})
+                try:
+                    path = f"/api/heaters/{quote(h['id'], safe='')}"
+                    if on is not None:
+                        result = self.post_json(path, {"power": bool(on)})
+                        if on and isinstance(result, dict) and result.get("powerRevision"):
+                            powered[h["id"]] = result["powerRevision"]
+                            levels[h["id"]] = result.get("state", {}).get("level")
+                    elif value is not None:
+                        body = {"level": int(value)}
+                        if isinstance(revisions, dict):
+                            revision = revisions.get(h["id"])
+                            if not isinstance(revision, str):
+                                continue
+                            body["powerRevision"] = revision
+                        self.post_json(path, body)
+                except requests.RequestException:
+                    failed.append(h["id"])
+            if on is True and powered:
+                return {"powerRevisions": powered, "levels": levels, "failed": failed}
+            if failed:
+                raise RuntimeError("Heater command failed for " + ", ".join(failed))
+            if on is True:
+                return {"powerRevisions": powered}
         else:
             raise ValueError(f"unknown fans control: {control_id}")
 

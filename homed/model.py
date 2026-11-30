@@ -23,6 +23,8 @@ class Control:
     # Epoch seconds a timed hold ends (gate). Carried raw so the browser renders
     # the wall-clock time in the VIEWER's timezone — the server may run in UTC.
     expires_at: int | None = None
+    power_revisions: dict[str, str] | None = None
+    slider_devices: list[dict] | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -40,4 +42,6 @@ class Control:
             "online": self.online,
             "estimate": self.estimate,
             "expires_at": self.expires_at,
+            **({"power_revisions": self.power_revisions} if self.power_revisions is not None else {}),
+            **({"slider_devices": self.slider_devices} if self.slider_devices is not None else {}),
         }

@@ -2,7 +2,7 @@
 import json
 import queue
 from pathlib import Path
-from urllib.parse import urlencode, urlparse
+from urllib.parse import quote, urlencode, urlparse
 from uuid import uuid4
 
 from flask import Flask, Response, jsonify, make_response, redirect, request, send_from_directory
@@ -78,19 +78,20 @@ def create_app(aggregator, home_rows, web):
 
     @app.get("/api/home")
     def home():
-        return jsonify({"sections": _home_sections(aggregator.state(), home_rows)})
+        snapshot = aggregator.state()
+        return jsonify({"sections": _home_sections(snapshot, home_rows), "revision": snapshot["revision"]})
 
     @app.post("/api/command")
     def command():
         body = request.get_json(silent=True) or {}
         try:
-            aggregator.dispatch(body["domain"], body["id"], body.get("payload", {}))
+            result = aggregator.dispatch(body["domain"], body["id"], body.get("payload", {}))
         except KeyError:
             return jsonify({"error": "unknown domain or id"}), 400
         except Exception as e:
             app.logger.warning("command failed: %s", e)
             return jsonify({"error": "backend command failed"}), 502
-        return jsonify({"ok": True})
+        return jsonify({"ok": True, **(result or {})})
 
     @app.get("/api/raw/pool")
     def raw_pool():
@@ -116,6 +117,25 @@ def create_app(aggregator, home_rows, web):
             app.logger.warning("raw fans fetch failed: %s", e)
             return jsonify({"error": "backend fetch failed"}), 502
 
+    @app.get("/api/slider/<kind>/<device_id>")
+    def slider_level(kind, device_id):
+        if not device_id or any(c in device_id for c in ("/", "\\", "%", "\x00")) or device_id in (".", ".."):
+            return jsonify({"error": "invalid device id"}), 400
+        encoded = quote(device_id, safe="")
+        if kind in ("lights", "heaters"):
+            domain, path = "fans", f"/api/slider/{kind}/{encoded}"
+        elif kind == "volume":
+            domain, path = "music", f"/api/music/{encoded}/volume"
+        else:
+            return jsonify({"error": "unknown slider"}), 404
+        try:
+            response = jsonify(aggregator.adapters[domain].get_json(path))
+            response.cache_control.no_store = True
+            return response
+        except Exception as e:
+            app.logger.warning("slider read failed: %s", e)
+            return jsonify({"error": "device level unavailable"}), 502
+
     @app.post("/api/raw/fans/cmd")
     def raw_fans_cmd():
         body = request.get_json(silent=True)
@@ -129,7 +149,7 @@ def create_app(aggregator, home_rows, web):
         except KeyError:
             return jsonify({"error": "no fans backend"}), 404
         try:
-            result = adapter.raw_command(path, body.get("body") or {})
+            result = aggregator.dispatch_raw("fans", path, body.get("body") or {})
         except ValueError as e:
             return jsonify({"error": str(e)}), 400
         except Exception as e:
@@ -162,7 +182,7 @@ def create_app(aggregator, home_rows, web):
         except KeyError:
             return jsonify({"error": "no music backend"}), 404
         try:
-            result = adapter.raw_command(path, body.get("body") or {})
+            result = aggregator.dispatch_raw("music", path, body.get("body") or {})
         except ValueError as e:
             return jsonify({"error": str(e)}), 400
         except Exception as e:
@@ -207,7 +227,7 @@ def create_app(aggregator, home_rows, web):
         except KeyError:
             return jsonify({"error": "no pool backend"}), 404
         try:
-            result = adapter.raw_command(path, body.get("body") or {})
+            result = aggregator.dispatch_raw("pool", path, body.get("body") or {})
         except ValueError as e:
             return jsonify({"error": str(e)}), 400
         except Exception as e:
@@ -227,7 +247,7 @@ def create_app(aggregator, home_rows, web):
             if not callable(fn):
                 continue
             try:
-                fn()
+                aggregator.goodnight(name)
                 results[name] = "ok"
             except Exception as e:
                 app.logger.warning("goodnight failed for %s: %s", name, e)

@@ -100,7 +100,7 @@ def test_auth_responses_are_not_cached(auth_client, path):
 
 def test_concurrent_unauthorized_fetches_start_only_one_login():
     html = (Path(__file__).parents[1] / "static/index.html").read_text()
-    helpers = html.split("// ── API helpers", 1)[1].split("async function postCommand", 1)[0]
+    helpers = html.split("// ── API helpers", 1)[1].split("const enqueueControl", 1)[0]
     script = """
 const assert = require('node:assert/strict');
 const navigations = [];
